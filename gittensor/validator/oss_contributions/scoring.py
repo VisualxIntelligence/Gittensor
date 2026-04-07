@@ -7,19 +7,21 @@ from typing import Dict, Tuple
 
 import bittensor as bt
 
-from gittensor.classes import Issue, MinerEvaluation, PrScoringResult, PRState, PullRequest
+from gittensor.classes import (
+    Issue,
+    MinerEvaluation,
+    PrScoringResultCategorized,
+    PRState,
+    PullRequest,
+)
 from gittensor.constants import (
-    CONTRIBUTION_SCORE_FOR_FULL_BONUS,
     EXCESSIVE_PR_PENALTY_BASE_THRESHOLD,
     MAINTAINER_ASSOCIATIONS,
     MAINTAINER_ISSUE_BONUS,
-    MAX_CODE_DENSITY_MULTIPLIER,
-    MAX_CONTRIBUTION_BONUS,
     MAX_ISSUE_AGE_BONUS,
     MAX_ISSUE_AGE_FOR_MAX_SCORE,
     MAX_ISSUE_CLOSE_WINDOW_DAYS,
     MAX_OPEN_PR_THRESHOLD,
-    MERGED_PR_BASE_SCORE,
     MIN_TOKEN_SCORE_FOR_BASE_SCORE,
     OPEN_PR_COLLATERAL_PERCENT,
     OPEN_PR_THRESHOLD_TOKEN_SCORE,
@@ -153,8 +155,8 @@ def calculate_base_score(
     token_config: TokenConfig,
     file_contents: Dict[str, FileContentPair],
 ) -> float:
-    """Calculate base score using code density scaling + contribution bonus."""
-    scoring_result: PrScoringResult = calculate_token_score_from_file_changes(
+    """Calculate base score using per-category code density scaling + contribution bonus."""
+    scoring_result: PrScoringResultCategorized = calculate_token_score_from_file_changes(
         pr.file_changes or [],
         file_contents,
         token_config,
@@ -169,25 +171,12 @@ def calculate_base_score(
         pr.leaf_count = scoring_result.score_breakdown.leaf_count
         pr.leaf_score = scoring_result.score_breakdown.leaf_score
 
-    # Calculate total lines changed across all files
-    total_lines = sum(f.total_lines for f in scoring_result.file_results)
+    initial_base_score = scoring_result.calculate_initial_base_score()
 
-    # Check minimum token score threshold for base score. PRs below threshold get 0 base score
-    if pr.token_score < MIN_TOKEN_SCORE_FOR_BASE_SCORE:
-        code_density = 0.0
-        initial_base_score = 0.0
-    elif total_lines > 0:
-        code_density = min(pr.token_score / total_lines, MAX_CODE_DENSITY_MULTIPLIER)
-        initial_base_score = MERGED_PR_BASE_SCORE * code_density
-    else:
-        code_density = 0.0
-        initial_base_score = 0.0
+    # Calculate contribution bonus from SOURCE category only
+    contribution_bonus = scoring_result.calculate_contribution_bonus()
 
-    # Calculate contribution bonus, capped
-    bonus_percent = min(1.0, scoring_result.total_score / CONTRIBUTION_SCORE_FOR_FULL_BONUS)
-    contribution_bonus = round(bonus_percent * MAX_CONTRIBUTION_BONUS, 2)
-
-    # Final base score = density-scaled base + contribution bonus
+    # Final base score = sum of per-category density bases + contribution bonus
     base_score = round(initial_base_score + contribution_bonus, 2)
 
     # Log with note if below token threshold
@@ -197,8 +186,7 @@ def calculate_base_score(
         else ''
     )
     bt.logging.info(
-        f'Base score: {initial_base_score:.2f} (density {code_density:.2f}){threshold_note} + {contribution_bonus} bonus '
-        f'({bonus_percent * 100:.0f}% of max {MAX_CONTRIBUTION_BONUS}) = {base_score:.2f}'
+        f'Base score: {initial_base_score:.2f}{threshold_note} + {contribution_bonus} bonus = {base_score:.2f}'
     )
 
     return base_score

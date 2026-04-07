@@ -8,7 +8,7 @@ from typing import DefaultDict, Dict, List, Optional, Set
 
 import bittensor as bt
 
-from gittensor.constants import MIN_TOKEN_SCORE_FOR_BASE_SCORE
+from gittensor.constants import MERGED_PR_BASE_SCORE, MIN_TOKEN_SCORE_FOR_BASE_SCORE
 from gittensor.utils.utils import parse_repo_name
 
 GITHUB_DOMAIN = 'https://github.com/'
@@ -462,6 +462,14 @@ class ScoreBreakdown:
         )
 
 
+class ScoringCategory(Enum):
+    """Category of a scored file"""
+
+    SOURCE = 'source'  # Non-test code files scored via tree-diff
+    TEST = 'test'  # Test files (any scoring method)
+    NON_CODE = 'non_code'  # Everything else (line-count, skipped, binary, etc.)
+
+
 @dataclass
 class FileScoreResult:
     """Result of scoring a single file."""
@@ -474,6 +482,14 @@ class FileScoreResult:
     scoring_method: str  # 'tree-diff', 'line-count', 'skipped-*'
     breakdown: Optional[ScoreBreakdown] = None  # Only populated for tree-diff scoring
 
+    @property
+    def category(self) -> ScoringCategory:
+        if self.is_test_file:
+            return ScoringCategory.TEST
+        if self.scoring_method == 'tree-diff':
+            return ScoringCategory.SOURCE
+        return ScoringCategory.NON_CODE
+
 
 @dataclass
 class PrScoringResult:
@@ -484,8 +500,110 @@ class PrScoringResult:
 
     total_score: float
     total_nodes_scored: int  # Total AST nodes scored across all files
+    total_lines: int  # Total lines changed across all files
     file_results: List[FileScoreResult]
     score_breakdown: Optional[ScoreBreakdown] = None  # Aggregated breakdown across all files
+
+    @property
+    def density(self) -> float:
+        """Code density (total_score / total_lines), capped at MAX_CODE_DENSITY_MULTIPLIER"""
+        from gittensor.constants import MAX_CODE_DENSITY_MULTIPLIER
+
+        if self.total_lines <= 0:
+            return 0.0
+        return min(self.total_score / self.total_lines, MAX_CODE_DENSITY_MULTIPLIER)
+
+
+_EMPTY_SCORING_RESULT = PrScoringResult(
+    total_score=0.0,
+    total_nodes_scored=0,
+    total_lines=0,
+    file_results=[],
+)
+
+
+@dataclass
+class PrScoringResultCategorized:
+    """Scoring results split by category, with aggregate totals"""
+
+    total_score: float
+    total_nodes_scored: int
+    score_breakdown: Optional[ScoreBreakdown]
+    by_category: Dict[ScoringCategory, PrScoringResult]
+
+    @property
+    def file_results(self) -> List[FileScoreResult]:
+        results = []
+        for pr_result in self.by_category.values():
+            results.extend(pr_result.file_results)
+        return results
+
+    def get(self, category: ScoringCategory) -> PrScoringResult:
+        """Get results for a specific category, returns empty result if none"""
+        return self.by_category.get(category, _EMPTY_SCORING_RESULT)
+
+    def calculate_initial_base_score(self) -> float:
+        """Sum of per-category density-scaled base scores, 0 if below threshold"""
+        token_score = self.score_breakdown.total_score if self.score_breakdown else 0.0
+        if token_score < MIN_TOKEN_SCORE_FOR_BASE_SCORE:
+            return 0.0
+        return sum(MERGED_PR_BASE_SCORE * self.get(cat).density for cat in ScoringCategory)
+
+    def calculate_contribution_bonus(self) -> float:
+        """Contribution bonus from SOURCE category score only"""
+        from gittensor.constants import CONTRIBUTION_SCORE_FOR_FULL_BONUS, MAX_CONTRIBUTION_BONUS
+
+        source_score = self.get(ScoringCategory.SOURCE).total_score
+        bonus_percent = min(1.0, source_score / CONTRIBUTION_SCORE_FOR_FULL_BONUS)
+        return round(bonus_percent * MAX_CONTRIBUTION_BONUS, 2)
+
+    @classmethod
+    def from_file_results(
+        cls,
+        file_results: List[FileScoreResult],
+    ) -> 'PrScoringResultCategorized':
+        """Build a categorized result from file results in a single pass"""
+        # Per-category accumulators
+        cat_files: Dict[ScoringCategory, List[FileScoreResult]] = {}
+        cat_score: Dict[ScoringCategory, float] = {}
+        cat_nodes: Dict[ScoringCategory, int] = {}
+        cat_lines: Dict[ScoringCategory, int] = {}
+        cat_breakdowns: Dict[ScoringCategory, List[ScoreBreakdown]] = {}
+
+        # Totals
+        total_score = 0.0
+        total_nodes = 0
+        all_breakdowns: List[ScoreBreakdown] = []
+
+        for f in file_results:
+            cat = f.category
+            cat_files.setdefault(cat, []).append(f)
+            cat_score[cat] = cat_score.get(cat, 0.0) + f.score
+            cat_nodes[cat] = cat_nodes.get(cat, 0) + f.nodes_scored
+            cat_lines[cat] = cat_lines.get(cat, 0) + f.total_lines
+            total_score += f.score
+            total_nodes += f.nodes_scored
+            if f.breakdown is not None:
+                cat_breakdowns.setdefault(cat, []).append(f.breakdown)
+                all_breakdowns.append(f.breakdown)
+
+        by_category: Dict[ScoringCategory, PrScoringResult] = {}
+        for cat, results in cat_files.items():
+            bd = cat_breakdowns.get(cat)
+            by_category[cat] = PrScoringResult(
+                total_score=cat_score[cat],
+                total_nodes_scored=cat_nodes[cat],
+                total_lines=cat_lines[cat],
+                file_results=results,
+                score_breakdown=sum(bd, start=ScoreBreakdown()) if bd else None,
+            )
+
+        return cls(
+            total_score=total_score,
+            total_nodes_scored=total_nodes,
+            score_breakdown=sum(all_breakdowns, start=ScoreBreakdown()) if all_breakdowns else None,
+            by_category=by_category,
+        )
 
 
 @dataclass

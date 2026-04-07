@@ -8,7 +8,7 @@ from tree_sitter import Node, Parser, Tree
 
 from gittensor.classes import (
     FileScoreResult,
-    PrScoringResult,
+    PrScoringResultCategorized,
     ScoreBreakdown,
 )
 from gittensor.constants import (
@@ -234,7 +234,7 @@ def calculate_token_score_from_file_changes(
     file_contents: Dict[str, FileContentPair],
     weights: TokenConfig,
     programming_languages: Dict[str, LanguageConfig],
-) -> PrScoringResult:
+) -> PrScoringResultCategorized:
     """
     Calculate contribution score using tree-sitter AST comparison.
 
@@ -245,18 +245,17 @@ def calculate_token_score_from_file_changes(
         programming_languages: Language weight mapping (for fallback/documentation files)
 
     Returns:
-        PrScoringResult with total score and per-file details
+        PrScoringResultCategorized with total score, per-file details, and per-category breakdowns
     """
     if not file_changes:
-        return PrScoringResult(
+        return PrScoringResultCategorized(
             total_score=0.0,
             total_nodes_scored=0,
-            file_results=[],
+            score_breakdown=None,
+            by_category={},
         )
 
     file_results: List[FileScoreResult] = []
-    total_score = 0.0
-    total_nodes_scored = 0
 
     for file in file_changes:
         ext = file.file_extension or ''
@@ -283,8 +282,6 @@ def calculate_token_score_from_file_changes(
             lang_config = programming_languages.get(ext)
             lang_weight = lang_config.weight if lang_config else DEFAULT_PROGRAMMING_LANGUAGE_WEIGHT
             file_score = lang_weight * lines_to_score * file_weight
-
-            total_score += file_score
 
             file_results.append(
                 FileScoreResult(
@@ -373,9 +370,6 @@ def calculate_token_score_from_file_changes(
         # Track nodes scored for this file
         nodes_scored = file_breakdown.added_count + file_breakdown.deleted_count
 
-        total_score += file_score
-        total_nodes_scored += nodes_scored
-
         file_results.append(
             FileScoreResult(
                 filename=file.short_name,
@@ -388,23 +382,13 @@ def calculate_token_score_from_file_changes(
             )
         )
 
-    # Compute total raw lines for logging
-    total_raw_lines = sum(f.total_lines for f in file_results)
-
-    # Compute aggregate breakdown from file_results
-    breakdowns = [r.breakdown for r in file_results if r.breakdown is not None]
-    total_breakdown = sum(breakdowns, start=ScoreBreakdown()) if breakdowns else None
+    result = PrScoringResultCategorized.from_file_results(file_results)
 
     log_scoring_results(
         file_results,
-        total_score,
-        total_raw_lines,
-        total_breakdown,
+        result.total_score,
+        sum(r.total_lines for r in result.by_category.values()),
+        result.score_breakdown,
     )
 
-    return PrScoringResult(
-        total_score=total_score,
-        total_nodes_scored=total_nodes_scored,
-        file_results=file_results,
-        score_breakdown=total_breakdown,
-    )
+    return result
